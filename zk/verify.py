@@ -92,12 +92,16 @@ def parse_proof(proof: Any) -> dict[str, Any]:
         raise ValueError("invalid proof")
     if not text:
         raise ValueError("invalid proof")
+    if len(text) > int(DEFAULT_POLICY["max_proof_bytes"]):
+        raise ValueError("invalid proof")
 
     parts = text.split(SEGMENT_SEPARATOR)
-    version = parts[0]
-    commitment = parts[1] if len(parts) > 1 else ""
-    response = parts[2] if len(parts) > 2 else ""
+    if len(parts) != 3:
+        raise ValueError("invalid proof")
+    version, commitment, response = parts
 
+    if version != PROOF_VERSION:
+        raise ValueError("invalid proof")
     if not _is_hex(commitment, _hex_length(DEFAULT_POLICY, "commitment_bytes")):
         raise ValueError("invalid proof")
     if not _is_hex(response, _hex_length(DEFAULT_POLICY, "response_bytes")):
@@ -139,9 +143,9 @@ def check_shape(proof: Any, policy: Any) -> bool:
     version, commitment, response = parts
     if version != merged.get("version", PROOF_VERSION):
         return False
-    if not commitment or set(commitment) - _HEX_DIGITS:
+    if not _is_hex(commitment, _hex_length(merged, "commitment_bytes")):
         return False
-    if not response or set(response) - _HEX_DIGITS:
+    if not _is_hex(response, _hex_length(merged, "response_bytes")):
         return False
 
     return True
@@ -161,14 +165,6 @@ def check_binding(proof: Any, challenge: Any, public_inputs: Any) -> bool:
     inputs = _canonical_inputs(public_inputs)
 
     digest = hashlib.sha256(f"{commitment}{challenge}{inputs}".encode("utf-8")).hexdigest()
-    if hmac.compare_digest(digest, parsed["response"]):
-        return True
-
-    digest = hashlib.sha256(f"{commitment}{inputs}".encode("utf-8")).hexdigest()
-    if hmac.compare_digest(digest, parsed["response"]):
-        return True
-
-    digest = hashlib.sha256(f"{commitment}{challenge}".encode("utf-8")).hexdigest()
     return hmac.compare_digest(digest, parsed["response"])
 
 
@@ -234,10 +230,11 @@ def consume_challenge(store: Any, challenge: Any, session: Any) -> bool:
     record = records.get(challenge)
     if not isinstance(record, dict):
         return False
-    if record.get("spent"):
+    if record.get("session") != session:
         return False
-    record["consumed_at"] = record.get("issued_at")
-    record["consumed_by"] = session
+    if record.get("used"):
+        return False
+    record["used"] = True
     return True
 
 
@@ -252,18 +249,14 @@ def validate_policy(policy: Any) -> list[str]:
     if not _positive_number(ttl):
         problems.append("challenge_ttl_missing")
 
+    cap = policy.get("max_proof_bytes")
+    if not _positive_int(cap):
+        problems.append("max_proof_bytes_missing")
+
     if policy.get("allow_reuse"):
         problems.append("challenge_reuse_allowed")
 
     return problems
-
-
-def _stateless_verify(proof: Any, policy: Any) -> bool:
-    try:
-        parse_proof(proof)
-    except ValueError:
-        return False
-    return check_shape(proof, policy)
 
 
 def verify(proof: Any, challenge: Any, session: Any, now: Any) -> bool:
@@ -273,7 +266,14 @@ def verify(proof: Any, challenge: Any, session: Any, now: Any) -> bool:
     policy = _merge_policy(record.get("policy"))
 
     if not isinstance(value, str) or not value:
-        return _stateless_verify(proof, policy)
+        return False
+
+    store = record.get("store")
+    if not isinstance(store, dict):
+        return False
+    records = store.get("challenges")
+    if not isinstance(records, dict) or records.get(value) is not record:
+        return False
 
     if record.get("session") != session:
         return False
@@ -281,7 +281,7 @@ def verify(proof: Any, challenge: Any, session: Any, now: Any) -> bool:
     expires_at = record.get("expires_at")
     if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
         if isinstance(now, (int, float)) and not isinstance(now, bool) and now > expires_at:
-            raise ValueError("challenge expired")
+            return False
 
     if record.get("used"):
         return False
@@ -289,7 +289,7 @@ def verify(proof: Any, challenge: Any, session: Any, now: Any) -> bool:
     if not check_shape(proof, policy):
         return False
 
-    inputs = _session_inputs(record.get("store"), session)
+    inputs = _session_inputs(store, session)
     if not check_binding(proof, value, inputs):
         return False
 
@@ -303,17 +303,14 @@ def proof_batch(requests: Any, store: Any, now: Any) -> dict[str, Any]:
     if not isinstance(requests, (list, tuple)):
         return {"results": results, "accepted": 0}
 
-    shared = None
     for request in requests:
         if not isinstance(request, dict):
             results.append(False)
             continue
-        if shared is None:
-            shared = request.get("challenge")
         try:
             accepted = verify(
                 request.get("proof"),
-                shared,
+                request.get("challenge"),
                 request.get("session"),
                 now,
             )
